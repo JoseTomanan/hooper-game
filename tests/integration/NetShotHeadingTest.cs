@@ -87,8 +87,6 @@ public partial class NetShotHeadingTest : Node3D
         _ball._PhysicsProcess(Dt);
         if (_stage == 4 && _driver.JustReleasedJumpShot)
             Require(_ball.StateMachine.HolderPeerId != _driverId, "authority must apply the OOB turnover");
-        if (_stage == 0 && _driver.ShotNetPhase == MovePhase.Recovery && _driver.ShotNetFrame == 5)
-            GD.Print("[shot-net] observer-delivery-pause 100ms");
         if (_driver.ShotNetPhase == MovePhase.Startup && _driver.ShotNetToken > 0)
         {
             _turnSamples++;
@@ -230,10 +228,12 @@ public partial class NetShotHeadingTest : Node3D
         _lastDisplayHeading = _other.DisplayHeading; _lastAnimationTime = _other.ShotNetAnimationTime;
         if (held && _ball.PresentationHolding && player.Phase == MovePhase.Recovery && player.MoveParam >= 2)
         {
-            if (++_fadeRecoveryHolds == 2)
+            _fadeRecoveryHolds++;
+            if (_recoveryResetTick < 0 &&
+                _ball.HasDeferredFadeawayRecoveryForHarness)
             {
                 _recoveryResetTick = _other.PlayerPresentationTick;
-                _ball.ResetPivotPresentationForHarness();
+                _ball.ResetAndRefillFadeawayRecoveryForHarness();
                 _lastPresentation = -1;
             }
         }
@@ -271,6 +271,7 @@ public partial class NetShotHeadingTest : Node3D
             {
                 _own = _role == "driver" ? _driver : _observer;
                 _other = _role == "driver" ? _observer : _driver;
+                if (_role == "observer") _ball.DeferFadeawayRecoveryForHarness(_driverId);
                 Require(_own.ContactNetPeerId == Multiplayer.GetUniqueId(), "genuine local owner premise");
                 RpcId(1, MethodName.ReadyToRun);
             }
@@ -319,7 +320,7 @@ public partial class NetShotHeadingTest : Node3D
             else
             {
                 Require(_startup > 20 && _active > 0 && _recovery > 10 && _holds > 0 && _observerFadeRecovery > 0 && _observerFakeRecovery > 0
-                    && _observerVoidedRecovery > 0 && _fadeRecoveryHolds >= 2 && _refilledRecovery,
+                    && _observerVoidedRecovery > 0 && _fadeRecoveryHolds > 0 && _refilledRecovery,
                     $"coherent observer samples startup={_startup} active={_active} recovery={_recovery} held={_holds} fadeHolds={_fadeRecoveryHolds} refill={_refilledRecovery} voidRecovery={_observerVoidedRecovery}");
                 GD.Print($"[shot-net] observer startup={_startup} active={_active} recovery={_recovery} holds={_holds} fadeawayHolds={_fadeRecoveryHolds} resyncs={_resets} recoveryRefill={_refilledRecovery} voidedRecovery={_observerVoidedRecovery}; phase/heading/actual AnimationTree/ball same server tick");
             }

@@ -35,8 +35,6 @@ def trial(args, delay, index):
     enqueued = dict.fromkeys(dwell, 0)
     children, streams, queue, logs = [], [], [], {}
     serial = 0
-    observer_pause_until = 0.0
-    observer_pause_applied = False
     error = None
     run_id = secrets.token_hex(6)
     # Source: https://docs.python.org/3.14/library/time.html#time.monotonic
@@ -68,9 +66,6 @@ def trial(args, delay, index):
         while any(child.poll() is None for child in children):
             if time.monotonic() > deadline:
                 raise RuntimeError("trial exceeded 45 seconds")
-            if not observer_pause_applied and "[shot-net] observer-delivery-pause 100ms" in logs["server"].read_text(encoding="utf-8", errors="replace"):
-                observer_pause_applied = True
-                observer_pause_until = time.monotonic() + .1
             readable, _, _ = select.select(list(sockets), [], [], .001)
             for sock in readable:
                 try:
@@ -96,10 +91,6 @@ def trial(args, delay, index):
                 heapq.heappush(queue, (queued + delay / 1000, serial, queued, target, destination, role, direction, payload))
             while queue and queue[0][0] <= time.monotonic():
                 _, _, queued, target, destination, role, direction, payload = heapq.heappop(queue)
-                if role == "observer" and direction == "server_to_client" and time.monotonic() < observer_pause_until:
-                    serial += 1
-                    heapq.heappush(queue, (observer_pause_until, serial, queued, target, destination, role, direction, payload))
-                    continue
                 # Source: https://docs.python.org/3.14/library/socket.html#socket.socket.sendto
                 target.sendto(payload, destination)
                 dwell[role, direction].append((time.monotonic() - queued) * 1000)
@@ -135,7 +126,6 @@ def trial(args, delay, index):
             "mean_ms": sum(values) / len(values) if values else None,
             "max_ms": max(values) if values else None}
     summary = {"mutation": args.mutation, "requested_delay_ms": delay, "repeat": index,
-               "observer_delivery_pause_ms": 100 if observer_pause_applied else 0,
                "passed": error is None, "error": error, "relay": relay, "observations": observations,
                "elapsed_seconds": time.monotonic() - started,
                "native_logs": str(ROOT / ".godot" / "shot-net" / "native" / run_id)}

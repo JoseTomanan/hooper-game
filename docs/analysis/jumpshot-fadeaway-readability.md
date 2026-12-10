@@ -48,7 +48,8 @@ while the authority ruled the shooter out of bounds and awarded possession.
 The authority recorded zero releases, and the owner and observer showed
 ordinary Recovery. Disabling the authority's ability to clear the predicted
 release flag failed the owner Recovery assertion. The observer also held
-successful FadeawayRecovery with a frozen animation clock during a relay
-pause, then refilled on a newer Recovery sample after an explicit call to
-the production presentation reset callback. This last case exercises reset
-and refill while ENet remains connected.
+successful FadeawayRecovery with a frozen animation clock. The fixture
+withholds incoming presentation frames by their source phase until the
+observer records an actual hold, then resets the production presentation
+buffer and refills it with newer Recovery frames. Gameplay messages keep
+flowing and ENet remains connected throughout.
