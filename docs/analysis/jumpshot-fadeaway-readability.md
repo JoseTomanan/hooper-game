@@ -41,9 +41,14 @@ Startup/Active, 0.403 m at Active/Recovery and 0.035 m at Recovery/neutral;
 the comparable prior asset measured 1.101 m, 0.680 m and 0.035 m. These are
 large movements; the recordings and deferred human review remain important.
 
-The 44-case JumpShotHeadingTest matrix passed, as did the 0 ms and 30 ms ENet
-shot-heading scenarios. The latter observe successful fadeaway and fake
-Recovery for owner and observer. Rejection and token-order repair were tested
-with synthetic reconciliation messages; a live networked out-of-bounds or
-possession-loss disagreement and a hold/reset specifically during Recovery are
-not established by those tests.
+The 44-case JumpShotHeadingTest matrix passed. The three-peer ENet
+shot-heading cases at 0 ms and 30 ms cover successful fadeaway and fake
+Recovery, plus a live disagreement: the owner predicted a fadeaway release
+while the authority ruled the shooter out of bounds and awarded possession.
+The authority recorded zero releases, and the owner and observer showed
+ordinary Recovery. Disabling the authority's ability to clear the predicted
+release flag failed the owner Recovery assertion. The observer also held
+successful FadeawayRecovery with a frozen animation clock during a relay
+pause, then refilled on a newer Recovery sample after an explicit call to
+the production presentation reset callback. This last case exercises reset
+and refill while ENet remains connected.

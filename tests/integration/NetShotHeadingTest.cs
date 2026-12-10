@@ -27,7 +27,10 @@ public partial class NetShotHeadingTest : Node3D
     private float _lastDisplayHeading;
     private double _lastAnimationTime;
     private bool _registered, _configured, _running, _finished, _begun, _targetRepair, _feinted;
-    private bool _rejectObserved;
+    private bool _rejectObserved, _voidedRelease, _predictedVoidedRelease, _correctedVoidedRecovery;
+    private int _observerVoidedRecovery, _fadeRecoveryHolds;
+    private bool _refilledRecovery;
+    private long _recoveryResetTick = -1;
     private double _elapsed;
     private readonly HashSet<int> _ready = new(), _done = new();
     private double Dt => 1.0 / Engine.PhysicsTicksPerSecond;
@@ -73,13 +76,23 @@ public partial class NetShotHeadingTest : Node3D
     private void ServerStep()
     {
         _driver.ShotNetTickServer(Dt); _observer.ShotNetTickServer(Dt);
+        // Move only the authority's court line past the shooter on the release
+        // tick. The owner still has a legal predicted release on its court.
+        if (_stage == 4 && _driver.JustReleasedJumpShot)
+        {
+            Require(_ball.StateMachine.HolderPeerId == _driverId, "voided release started with possession");
+            _ball.CourtMin = new Vector2(2f, _ball.CourtMin.Y);
+            _voidedRelease = true;
+        }
         _ball._PhysicsProcess(Dt);
+        if (_stage == 4 && _driver.JustReleasedJumpShot)
+            Require(_ball.StateMachine.HolderPeerId != _driverId, "authority must apply the OOB turnover");
+        if (_stage == 0 && _driver.ShotNetPhase == MovePhase.Recovery && _driver.ShotNetFrame == 5)
+            GD.Print("[shot-net] observer-delivery-pause 100ms");
         if (_driver.ShotNetPhase == MovePhase.Startup && _driver.ShotNetToken > 0)
         {
             _turnSamples++;
             Require(_driver.Heading > 0f, "authority must actually turn during Startup");
-            if (_stage == 0 && _driver.ShotNetFrame == 8)
-                GD.Print("[shot-net] observer-delivery-pause 100ms");
         }
         if (_tick != 150) return;
         int releases = _ball.SuccessfulShotReleasesForHarness - _stageBaseline;
@@ -87,11 +100,11 @@ public partial class NetShotHeadingTest : Node3D
         if (_stage == 0) _normalReleases = releases;
         GD.Print($"[shot-net] authority stage={_stage} successfulReleases={releases} heading={_driver.Heading} target={_driver.ShotNetTarget} ack={_driver.SprintAckForHarness}");
         Rpc(MethodName.StageVerdict, _stage, releases);
-        if (_stage < 3)
+        if (_stage < 4)
         { int next = _stage + 1; SetStage(next); Rpc(MethodName.SetStage, next); }
         else
         {
-            Require(_normalReleases == 1 && _turnSamples > 20, "authority release/turn controls must execute");
+            Require(_normalReleases == 1 && _turnSamples > 20 && _voidedRelease, "authority release/turn controls must execute");
             Rpc(MethodName.ValidateClients); _running = false;
         }
     }
@@ -151,10 +164,15 @@ public partial class NetShotHeadingTest : Node3D
         else _own.ShotNetTickOwner(Dt, _ => { });
         _other.ShotNetTickRemote();
         _ball._PhysicsProcess(Dt);
+        if (owner && _stage == 4 && _ball.SuccessfulShotReleasesForHarness == _stageBaseline + 1
+            && _own.DisplayFadeaway())
+            _predictedVoidedRelease = true;
         if (owner && _own.ShotNetPhase == MovePhase.Recovery)
         {
             string node = _own.ActiveAnimNodeForHarness;
             if (_stage == 0) { Require(node == "FadeawayRecovery", $"owner successful fadeaway Recovery got {node}"); _ownerFadeRecovery++; }
+            if (_stage == 4 && _predictedVoidedRelease && node == "JumpshotRecovery")
+                _correctedVoidedRecovery = true;
             if (_stage is 1 or 2) { Require(node == "JumpshotRecovery", $"owner fake Recovery got {node}"); _ownerFakeRecovery++; }
         }
         if (!owner) ObservePresentation();
@@ -162,9 +180,12 @@ public partial class NetShotHeadingTest : Node3D
 
     private void ObservePresentation()
     {
+        if (_other.PlayerPresentationTick < 0) return; // reset refill has no rendered source tick
         if (_other.ShotNetDisplayed is not { } player || player.MoveId != "jumpshot") return;
         var animation = _other.AnimationDisplaySnapshot;
-        Require(_other.PlayerPresentationTick == _ball.RenderedPresentationTick
+        // A locally held ball skips the remote ball renderer after the turnover.
+        bool ballIsLocal = _stage == 4 && _ball.StateMachine.HolderPeerId == _observerId;
+        Require((ballIsLocal || _other.PlayerPresentationTick == _ball.RenderedPresentationTick)
             && _other.PlayerPresentationTick == animation.PresentationTick,
             "remote heading/pose/ball must consume one ADR-0027 server tick");
         Require(Math.Abs(PlayerController.ShotNetWrap(_other.DisplayHeading - player.Heading)) < 1e-6f
@@ -182,10 +203,22 @@ public partial class NetShotHeadingTest : Node3D
         if (player.Phase == MovePhase.Recovery)
         {
             _recovery++;
-            if (player.MoveParam >= 2) _observerFadeRecovery++;
+            if (_stage == 4)
+            {
+                Require(player.MoveParam < 2 && _other.ActiveAnimNodeForHarness == "JumpshotRecovery",
+                    "observer must show ordinary Recovery for the voided release");
+                _observerVoidedRecovery++;
+            }
+            if (player.MoveParam >= 2)
+            {
+                _observerFadeRecovery++;
+                if (_recoveryResetTick >= 0 && _other.PlayerPresentationTick > _recoveryResetTick)
+                    _refilledRecovery = true;
+            }
             else _observerFakeRecovery++;
         }
-        if (_lastPresentation == _other.PlayerPresentationTick)
+        bool held = _lastPresentation == _other.PlayerPresentationTick;
+        if (held)
         {
             _holds++;
             Require(_other.DisplayHeading == _lastDisplayHeading
@@ -195,6 +228,15 @@ public partial class NetShotHeadingTest : Node3D
         if (_ball.PresentationResyncCount != _lastReset) _resets++;
         _lastReset = _ball.PresentationResyncCount; _lastPresentation = _other.PlayerPresentationTick;
         _lastDisplayHeading = _other.DisplayHeading; _lastAnimationTime = _other.ShotNetAnimationTime;
+        if (held && _ball.PresentationHolding && player.Phase == MovePhase.Recovery && player.MoveParam >= 2)
+        {
+            if (++_fadeRecoveryHolds == 2)
+            {
+                _recoveryResetTick = _other.PlayerPresentationTick;
+                _ball.ResetPivotPresentationForHarness();
+                _lastPresentation = -1;
+            }
+        }
     }
 
     [Rpc(MultiplayerApi.RpcMode.AnyPeer, TransferMode = MultiplayerPeer.TransferModeEnum.Reliable)]
@@ -269,16 +311,17 @@ public partial class NetShotHeadingTest : Node3D
             if (_role == "driver")
             {
                 Require(_corrections > 30 && _replaySamples > 5 && _largestCorrection > .01f
-                    && _targetRepair && _rejectObserved && _ownerFadeRecovery > 0 && _ownerFakeRecovery > 0,
-                    $"genuine prediction proof corrections={_corrections} replaySteps={_replaySamples} headingCorrection={_largestCorrection} targetRepair={_targetRepair} reject={_rejectObserved}");
+                    && _predictedVoidedRelease && _correctedVoidedRecovery && _targetRepair && _rejectObserved && _ownerFadeRecovery > 0 && _ownerFakeRecovery > 0,
+                    $"genuine prediction proof corrections={_corrections} replaySteps={_replaySamples} headingCorrection={_largestCorrection} targetRepair={_targetRepair} reject={_rejectObserved} voidPredicted={_predictedVoidedRelease} voidCorrected={_correctedVoidedRecovery}");
                 _own.ShotNetVerifyInstanceOrdering(_mutation, Dt);
                 GD.Print($"[shot-net] owner genuineCorrections={_corrections} startupReplaySteps={_replaySamples} maxError={_largestReplayError} headingCorrection={_largestCorrection} targetRepair={_targetRepair} rejected={_rejectObserved}; positional/contact replay limitations retained");
             }
             else
             {
-                Require(_startup > 20 && _active > 0 && _recovery > 10 && _holds > 0 && _observerFadeRecovery > 0 && _observerFakeRecovery > 0,
-                    $"coherent observer samples startup={_startup} active={_active} recovery={_recovery} held={_holds}");
-                GD.Print($"[shot-net] observer startup={_startup} active={_active} recovery={_recovery} holds={_holds} resets={_resets}; phase/heading/actual AnimationTree/ball same server tick");
+                Require(_startup > 20 && _active > 0 && _recovery > 10 && _holds > 0 && _observerFadeRecovery > 0 && _observerFakeRecovery > 0
+                    && _observerVoidedRecovery > 0 && _fadeRecoveryHolds >= 2 && _refilledRecovery,
+                    $"coherent observer samples startup={_startup} active={_active} recovery={_recovery} held={_holds} fadeHolds={_fadeRecoveryHolds} refill={_refilledRecovery} voidRecovery={_observerVoidedRecovery}");
+                GD.Print($"[shot-net] observer startup={_startup} active={_active} recovery={_recovery} holds={_holds} fadeawayHolds={_fadeRecoveryHolds} resyncs={_resets} recoveryRefill={_refilledRecovery} voidedRecovery={_observerVoidedRecovery}; phase/heading/actual AnimationTree/ball same server tick");
             }
             RpcId(1, MethodName.Completed);
         }
@@ -292,7 +335,7 @@ public partial class NetShotHeadingTest : Node3D
         int sender = Multiplayer.GetRemoteSenderId();
         Require(sender == _driverId || sender == _observerId, "completion sender");
         _done.Add(sender); if (_done.Count != 2) return;
-        Rpc(MethodName.AllPassed); Finish(true, "authoritative releases normal=1 fakes=0 rejected=0; two client gates");
+        Rpc(MethodName.AllPassed); Finish(true, "authoritative releases normal=1 fakes=0 rejected=0 voided=0; two client gates");
     }
     [Rpc(TransferMode = MultiplayerPeer.TransferModeEnum.Reliable)]
     private void AllPassed() => Finish(true, "real ENet prediction/correction and coherent observer proof");
