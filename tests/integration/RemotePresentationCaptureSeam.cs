@@ -15,12 +15,29 @@ public partial class BallController
     private ulong? _continuityLastDrainStamp;
     private bool _continuityDelayApplied, _continuityDelayReleased;
     private Func<bool> _continuityReleaseReady;
+    private int _fadeawayRecoveryDelayPeer;
+    private readonly Queue<WorldPresentationFrame> _fadeawayRecoveryDelayedFrames = new();
     internal int ContinuityDelayedFrameCount { get; private set; }
     internal int ContinuityActualDelayTicks { get; private set; }
     internal int ContinuityDelayedStartupCounter { get; private set; } = -1;
     internal bool ContinuityPresentationUnderflowObserved { get; private set; }
     internal bool ContinuityPresentationDelayApplied => _continuityDelayApplied;
     internal int ContinuityReleaseWaitTicks { get; private set; }
+
+    internal void DeferFadeawayRecoveryForHarness(int shooterPeer) =>
+        _fadeawayRecoveryDelayPeer = shooterPeer;
+
+    internal bool HasDeferredFadeawayRecoveryForHarness => _fadeawayRecoveryDelayedFrames.Count != 0;
+
+    internal void ResetAndRefillFadeawayRecoveryForHarness()
+    {
+        if (_fadeawayRecoveryDelayedFrames.Count == 0)
+            throw new InvalidOperationException("Recovery reset requires deferred ENet presentation frames.");
+        ResetRemotePresentation();
+        _fadeawayRecoveryDelayPeer = 0;
+        while (_fadeawayRecoveryDelayedFrames.TryDequeue(out var frame))
+            EnqueueRemotePresentationFrame(frame);
+    }
 
     internal void ConfigureContinuityPresentationDelay(int ticks, Func<bool> releaseReady = null)
     {
@@ -39,6 +56,17 @@ public partial class BallController
 
     partial void DeferRemotePresentationForHarness(WorldPresentationFrame frame, ref bool defer)
     {
+        // Let the observer reach Recovery, then withhold its next source ticks
+        // until the existing buffer actually holds. All gameplay RPCs run live.
+        if (_fadeawayRecoveryDelayPeer != 0 &&
+            (_fadeawayRecoveryDelayedFrames.Count != 0 || frame.Players.Any(p =>
+                p.PeerId == _fadeawayRecoveryDelayPeer && p.MoveId == "jumpshot" &&
+                p.Phase == MovePhase.Recovery && p.MoveParam >= 2f && p.FrameInPhase >= 6)))
+        {
+            _fadeawayRecoveryDelayedFrames.Enqueue(frame);
+            defer = true;
+            return;
+        }
         if (_continuityDelayTicks == 0 || (_continuityDelayReleased && _continuityReleaseReady == null)) return;
         if (!_continuityDelayApplied)
         {

@@ -40,9 +40,8 @@ namespace HOOPERGAME.Tests.Integration;
 // ── Scenario "mid-pivot" ─────────────────────────────────────────────────
 // Shooter's Heading is forced to exactly 180° off the rim direction
 // (back-to-basket — the same worst case ShotFacingTests exercises) BEFORE
-// JumpShot begins. #428 now turns this ordinary-rate shot during Startup.
-// Assert the actual squared-up release premise and ordinary presentation.
-// JumpShotHeadingTest's explicit lower-rate fixture retains fadeaway coverage.
+// JumpShot begins. The default shot turn leaves it beyond the fadeaway
+// threshold at release. Assert that premise and the fadeaway presentation.
 //
 // ── Scenario "squared-up" ─────────────────────────────────────────────────
 // The control this is checked against (mirrors ContestScatterTest's
@@ -162,26 +161,23 @@ public partial class FadeawayTriggerTest : Node
         MoveAnimState resolved = MoveAnimResolver.Resolve(_shooter.PhaseForHarness, displayFadeaway);
         bool pass;
 
-        // #428: even the back-facing Begin now squares up during normal
-        // Startup. Prove its actual release-angle premise before presentation.
+        // Heading is fixed throughout Active. Read it while the shot is
+        // still Active so this is the heading used by its only release.
         float releaseAngle = ShotFacing.AngleFromTarget(_shooter.Heading, _shooter.GlobalPosition, RimCenter);
-        if (releaseAngle > 1e-4f || _ball.SuccessfulShotReleasesForHarness != 1)
+        bool angleMatches = IsMidPivotScenario ? releaseAngle > Mathf.Pi / 2f : releaseAngle <= 1e-4f;
+        if (!angleMatches || _ball.SuccessfulShotReleasesForHarness != 1)
         {
             Fail($"release premise: angle={releaseAngle}, releases={_ball.SuccessfulShotReleasesForHarness}");
-            Finish(); return;
+            Finish();
+            return;
         }
-        {
-            pass = !displayFadeaway && resolved == MoveAnimState.Active;
-            if (pass)
-            {
-                GD.Print("[fadeaway-trigger] PASS — scenario=squared-up, DisplayFadeaway()=false, resolved=Active.");
-            }
-            else
-            {
-                Fail($"scenario=squared-up expected DisplayFadeaway()==false and resolved==Active (never FadeawayActive), " +
-                     $"got DisplayFadeaway()={displayFadeaway}, resolved={resolved}, phase={_shooter.PhaseForHarness}.");
-            }
-        }
+
+        var expected = IsMidPivotScenario ? MoveAnimState.FadeawayActive : MoveAnimState.Active;
+        pass = displayFadeaway == IsMidPivotScenario && resolved == expected;
+        if (pass)
+            GD.Print($"[fadeaway-trigger] PASS scenario={_scenario}, release angle={releaseAngle}, resolved={resolved}.");
+        else
+            Fail($"scenario={_scenario} expected {expected}, got {resolved} (DisplayFadeaway={displayFadeaway}).");
 
         Finish(pass ? 0 : 1);
     }

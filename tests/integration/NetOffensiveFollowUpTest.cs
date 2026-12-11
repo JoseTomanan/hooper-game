@@ -167,8 +167,7 @@ public partial class NetOffensiveFollowUpTest : Node3D
             bool rejectionTransition = _rejectHead && move is JumpShot &&
                 (_server || _previousMove is Hesitation);
             if (_rejectHead && !_server && _previousMove is Hesitation && move is JumpShot)
-                _rejectedClientHead = _previousPhase != MovePhase.Recovery ||
-                    _previousFrameInPhase < _previousMove.FrameData.RecoveryFrames - 1;
+                _rejectedClientHead |= !PreviousMoveEndsNaturally;
             if (_moves.Count != 0 && !rejectionTransition && _frame != _lastMoveEnd + 1)
                 return Fail($"gap between {_moves[^1]} and {move.Id}: ended {_lastMoveEnd}, began {_frame}");
 
@@ -176,7 +175,7 @@ public partial class NetOffensiveFollowUpTest : Node3D
             _requestIds.Add(requestId);
             GD.Print($"{Prefix} {Role} begin #{requestId} {move.Id} on frame {_frame}");
         }
-        else if (_previousMove != null && !paused)
+        else if (_previousMove != null && !paused && !ObserveRejectedFollowUp(move, phase))
         {
             int expectedFrame = _previousFrameInPhase + 1;
             var data = _previousMove.FrameData;
@@ -198,23 +197,29 @@ public partial class NetOffensiveFollowUpTest : Node3D
                     return Fail($"{_previousMove.Id} did not finish {_previousPhase} exactly once: {phase}/{frame}");
             }
             else if (phase != _previousPhase || frame != expectedFrame)
-            {
-                // The lost-possession variant permits the server to reject the
-                // speculative first follow-up. The predecessor itself must finish.
-                bool rejectedResetFollowUp = _reset && !_server && _moves.Count == 2 &&
-                    phase == MovePhase.Inactive && move == null;
-                bool rejectedDribbleFollowUp = _rejectHead && !_server && _moves.Count == 2 &&
-                    phase == MovePhase.Inactive && move == null;
-                _rejectedClientHead |= rejectedDribbleFollowUp;
-                if (!rejectedResetFollowUp && !rejectedDribbleFollowUp)
-                    return Fail($"{_previousMove.Id}: expected {_previousPhase}/{expectedFrame}; got {phase}/{frame}");
-            }
+                return Fail($"{_previousMove.Id}: expected {_previousPhase}/{expectedFrame}; got {phase}/{frame}");
         }
 
         if (move == null && _previousMove != null) _lastMoveEnd = _frame;
         _previousMove = move;
         _previousPhase = phase;
         _previousFrameInPhase = frame;
+        return true;
+    }
+
+    private bool PreviousMoveEndsNaturally => _previousPhase == MovePhase.Recovery &&
+        _previousFrameInPhase + 1 == _previousMove.FrameData.RecoveryFrames;
+
+    private bool ObserveRejectedFollowUp(CommittedMove move, MovePhase phase)
+    {
+        // A reliable rejection can arrive on any predicted tick, including
+        // the last tick before a phase boundary. Natural completion is not evidence.
+        if (_server || !(_reset || _rejectHead) || _moves.Count != 2 ||
+            _previousMove is not Hesitation || move != null || phase != MovePhase.Inactive ||
+            PreviousMoveEndsNaturally)
+            return false;
+
+        _rejectedClientHead |= _rejectHead;
         return true;
     }
 
