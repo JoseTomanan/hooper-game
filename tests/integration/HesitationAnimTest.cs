@@ -26,6 +26,7 @@ namespace HOOPERGAME.Tests.Integration;
 //   …=hesitation-startup-differs-from-recovery | hesitation-clip-drives-the-rig
 //   …=hesitation-active-raises-hips | control-hesitation-recovery-lowers-hips
 //   …=hesitation-active-is-held | control-hesitation-startup-is-not-held
+//   …=hesitation-entry-left | hesitation-entry-right
 //   Exit: 0 = PASS, 1 = FAIL (via GetTree().Quit) — the ADR-0016 exit-code contract.
 //
 // ── moveId IS "hesitation" ────────────────────────────────────────────────
@@ -52,9 +53,9 @@ namespace HOOPERGAME.Tests.Integration;
 // A live dribble, then BeginMoveForHarness — downstream of every gate
 // PlayerController.BeginCommittedMove imposes (the #193 dead-Held rule, which
 // Hesitation shares with Crossover/BehindTheBack/StepBack/RetreatDribble/etc).
-// This harness is COSMETIC-ONLY: it never observes or feeds BallState,
-// HasDribbled, or any gameplay constant — HesitationTests (if any exist) own
-// that half; this file owns only the display layer.
+// This harness verifies presentation. Entry scenarios require a live dribble
+// in the starting hand through the return to neutral, alongside final-pose
+// continuity. HesitationTests own the simulation rules.
 //
 // ── Why ActiveAnimNodeForHarness, not the resolver's return value (#257) ────
 // Travel() to a missing/misnamed state only LOGS; it never throws. Only the
@@ -249,6 +250,8 @@ public partial class HesitationAnimTest : Node
         "hesitation-active-raises-hips",
         "control-hesitation-recovery-lowers-hips",
         "hesitation-active-is-held",
+        "hesitation-entry-left",
+        "hesitation-entry-right",
         "control-hesitation-startup-is-not-held",
     };
 
@@ -330,6 +333,35 @@ public partial class HesitationAnimTest : Node
     private int _perTickIntervalsActive;
     private int _perTickIntervalsStartup;
 
+    // A temporary pose reported at Travel() is still a displayed sample and
+    // must participate in this boundary check. The older clip tests deliberately
+    // skip it to ask a different question about the settled animation phase.
+    private const float EntryFootMaxMeters = 0.02f;
+    private const float EntryRiseMinMeters = 0.10f;
+    private const float EntryActiveDriftMaxMeters = 0.04f;
+    private Skeleton3D _entrySkeleton;
+    private EntryPose? _pendingEntryPose;
+    private EntryPose? _previousEntryPose;
+    private int _entryLeftFoot;
+    private int _entryRightFoot;
+    private int _entryHips;
+    private float _neutralHipY;
+    private float _startupRise;
+    private float _activeEntryHipY;
+    private float _activeHeightDrift;
+    private int _entryReturnSamples;
+    private float _worstEntryFootMeters;
+    private string _worstEntryPair = "";
+
+    private readonly record struct EntryPose(ulong Tick, string Move, MovePhase Phase, int Frame,
+        Vector3 LeftFoot, Vector3 RightFoot, Vector3 Hips, HandSide Hand, bool LiveDribble)
+    {
+        public string Label => $"{Phase} {Frame} at tick {Tick}";
+    }
+
+    private bool IsEntryScenario => _scenario is "hesitation-entry-left" or "hesitation-entry-right";
+    private HandSide EntryHand => _scenario == "hesitation-entry-left" ? HandSide.Left : HandSide.Right;
+
     public override void _Ready()
     {
         string[] args = OS.GetCmdlineUserArgs().Concat(OS.GetCmdlineArgs()).ToArray();
@@ -369,6 +401,27 @@ public partial class HesitationAnimTest : Node
 
         AddChild(players); // matches scenes/Main.tscn: Players before Ball
         AddChild(_ball);
+
+        if (IsEntryScenario)
+        {
+            _entrySkeleton = FindSkeleton(_actor);
+            _entryLeftFoot = _entrySkeleton?.FindBone("mixamorig_LeftFoot") ?? -1;
+            _entryRightFoot = _entrySkeleton?.FindBone("mixamorig_RightFoot") ?? -1;
+            _entryHips = _entrySkeleton?.FindBone("mixamorig_Hips") ?? -1;
+            if (_entryLeftFoot < 0 || _entryRightFoot < 0 || _entryHips < 0)
+            {
+                Fail("entry continuity needs the final skeleton's feet and hips");
+                Finish();
+                return;
+            }
+            _entrySkeleton.SkeletonUpdated += CaptureEntryPose;
+        }
+    }
+
+    public override void _ExitTree()
+    {
+        if (GodotObject.IsInstanceValid(_entrySkeleton))
+            _entrySkeleton.SkeletonUpdated -= CaptureEntryPose;
     }
 
     public override void _PhysicsProcess(double delta)
@@ -376,6 +429,12 @@ public partial class HesitationAnimTest : Node
         if (_finished) return;
         _elapsed += delta;
         _frame++;
+        if (_pendingEntryPose is EntryPose pose)
+        {
+            _pendingEntryPose = null;
+            ObserveEntryPose(pose);
+            if (_finished) return;
+        }
 
         switch (_step)
         {
@@ -405,8 +464,10 @@ public partial class HesitationAnimTest : Node
                     Finish();
                     return;
                 }
+                if (IsEntryScenario) _actor.SetHandSideForHarness(EntryHand);
                 _step = Step.Act;
-                _stepDeadlineFrame = _frame + ActFrames;
+                // Capture a settled stationary dribble before beginning the move.
+                _stepDeadlineFrame = _frame + (IsEntryScenario ? 45 : ActFrames);
                 break;
 
             case Step.Act:
@@ -427,8 +488,11 @@ public partial class HesitationAnimTest : Node
                 break;
 
             case Step.Observe:
-                Observe();
-                if (_frame >= _stepDeadlineFrame) RenderVerdict();
+                if (!IsEntryScenario)
+                {
+                    Observe();
+                    if (_frame >= _stepDeadlineFrame) RenderVerdict();
+                }
                 break;
         }
 
@@ -439,6 +503,98 @@ public partial class HesitationAnimTest : Node
                  $"sawActive={_sawActive}, sawRecovery={_sawRecovery}.");
             Finish();
         }
+    }
+
+    private void CaptureEntryPose()
+    {
+        if (_finished || _step is Step.AwaitTipoff or Step.AwaitDribble) return;
+        var snapshot = _actor.AnimationDisplaySnapshot;
+        Vector3 WorldBone(int bone) => _entrySkeleton.GlobalTransform * _entrySkeleton.GetBoneGlobalPose(bone).Origin;
+        _pendingEntryPose = new EntryPose(Engine.GetPhysicsFrames(), _actor.DisplayMoveId(),
+            _actor.DisplayMove().phase, snapshot.FrameInPhase, WorldBone(_entryLeftFoot),
+            WorldBone(_entryRightFoot), WorldBone(_entryHips), _actor.DisplayHandSide,
+            _ball.State == BallState.Dribbling && _ball.StateMachine.HolderPeerId == 1);
+    }
+
+    private void ObserveEntryPose(EntryPose sample)
+    {
+        if (_step != Step.Observe)
+        {
+            _previousEntryPose = sample;
+            return;
+        }
+        if (_previousEntryPose is not EntryPose previous)
+        {
+            Fail($"{_scenario}: no final neutral pose before {sample.Label}");
+            Finish();
+            return;
+        }
+        string expectedMove = sample.Phase == MovePhase.Inactive ? "" : "hesitation";
+        if (sample.Tick != previous.Tick + 1 || (sample.Move ?? "") != expectedMove
+            || sample.Hand != EntryHand || previous.Hand != EntryHand || !sample.LiveDribble || !previous.LiveDribble
+            || !sample.LeftFoot.IsFinite() || !sample.RightFoot.IsFinite() || !sample.Hips.IsFinite()
+            || !previous.LeftFoot.IsFinite() || !previous.RightFoot.IsFinite() || !previous.Hips.IsFinite())
+        {
+            Fail($"{_scenario}: invalid entry samples {previous.Label} -> {sample.Label}, " +
+                $"move '{sample.Move}', expected {EntryHand} hand, observed {previous.Hand}/{sample.Hand}, " +
+                $"live dribble {previous.LiveDribble}/{sample.LiveDribble}");
+            Finish();
+            return;
+        }
+
+        bool adjacentPhase = previous.Phase switch
+        {
+            MovePhase.Inactive when _entryReturnSamples == 0 => sample.Phase == MovePhase.Startup
+                && sample.Frame is 0 or 1,
+            MovePhase.Inactive => sample.Phase == MovePhase.Inactive && sample.Frame == 0,
+            MovePhase.Startup when previous.Frame < 3 => sample.Phase == MovePhase.Startup
+                && sample.Frame == previous.Frame + 1,
+            MovePhase.Startup => sample.Phase == MovePhase.Active && sample.Frame == 0,
+            MovePhase.Active when previous.Frame < 7 => sample.Phase == MovePhase.Active
+                && sample.Frame == previous.Frame + 1,
+            MovePhase.Active => sample.Phase == MovePhase.Recovery && sample.Frame == 0,
+            MovePhase.Recovery when previous.Frame < 5 => sample.Phase == MovePhase.Recovery
+                && sample.Frame == previous.Frame + 1,
+            MovePhase.Recovery => sample.Phase == MovePhase.Inactive && sample.Frame == 0,
+            _ => false,
+        };
+        if (!adjacentPhase)
+        {
+            Fail($"{_scenario}: unexpected phase samples {previous.Label} -> {sample.Label}");
+            Finish();
+            return;
+        }
+
+        if (previous.Phase == MovePhase.Inactive && _entryReturnSamples == 0)
+            _neutralHipY = previous.Hips.Y;
+        float left = sample.LeftFoot.DistanceTo(previous.LeftFoot);
+        float right = sample.RightFoot.DistanceTo(previous.RightFoot);
+        float footTravel = Math.Max(left, right);
+        if (footTravel > _worstEntryFootMeters)
+        {
+            _worstEntryFootMeters = footTravel;
+            _worstEntryPair = $"{previous.Label} -> {sample.Label} {(left >= right ? "left" : "right")} foot";
+        }
+        _previousEntryPose = sample;
+        if (sample.Phase == MovePhase.Startup && sample.Frame == 3)
+            _startupRise = sample.Hips.Y - _neutralHipY;
+        if (sample.Phase == MovePhase.Active && sample.Frame is >= 1 and <= 3)
+        {
+            if (sample.Frame == 1) _activeEntryHipY = sample.Hips.Y;
+            _activeHeightDrift = Math.Max(_activeHeightDrift, Math.Abs(sample.Hips.Y - _activeEntryHipY));
+        }
+        if (sample.Phase != MovePhase.Inactive || ++_entryReturnSamples < 2) return;
+
+        float activeRise = _activeEntryHipY - _neutralHipY;
+        GD.Print($"[hesitation-anim] {_scenario}: worst adjacent foot displacement " +
+            $"{_worstEntryFootMeters:F3} m at {_worstEntryPair}, hip rise at Startup 3 {_startupRise:F3} m " +
+            $"and Active 1 {activeRise:F3} m, Active 1 to 3 height drift {_activeHeightDrift:F3} m");
+        bool pass = _worstEntryFootMeters <= EntryFootMaxMeters
+            && _startupRise >= EntryRiseMinMeters && activeRise >= EntryRiseMinMeters
+            && _activeHeightDrift <= EntryActiveDriftMaxMeters;
+        if (!pass) Fail($"entry requires foot displacement <= {EntryFootMaxMeters:F3} m, " +
+            $"hip rise >= {EntryRiseMinMeters:F3} m and Active drift <= {EntryActiveDriftMaxMeters:F3} m");
+        Finish(pass ? 0 : 1);
     }
 
     private void Observe()
