@@ -478,6 +478,8 @@ _ADDITIONAL_SINGLE_ROWS += "".join(
     for scenario in ("fifo", "outside", "boundary", "held", "held-outside", "loss-regain", "terminal", "context", "shot", "pump-fake")
 )
 
+_ADDITIONAL_SINGLE_ROWS += "HesitationAnimTest.tscn|hesitation-entry-left\nHesitationAnimTest.tscn|hesitation-entry-right\n"
+
 _ADDITIONAL_MULTIPROCESS_ROWS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("fadeaway-form", "tests/integration/run-fadeaway-form.sh godot", "JumpshotFormCapture.tscn",
      (".godot/418/429-proof-*/**/*",)),
