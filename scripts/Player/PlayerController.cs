@@ -1568,6 +1568,11 @@ public partial class PlayerController : CharacterBody3D
 				Name = "CrossoverPose", Player = this,
 				AnimationPlayer = GetNodeOrNull<AnimationPlayer>("AnimationPlayer")
 			});
+			protectionSkeleton.AddChild(new HesitationPose
+			{
+				Name = "HesitationPose", Player = this,
+				AnimationPlayer = GetNodeOrNull<AnimationPlayer>("AnimationPlayer")
+			});
 			protectionSkeleton.AddChild(new PivotPose
 			{
 				Name = "PivotPose", Player = this,
@@ -3275,12 +3280,15 @@ public partial class PlayerController : CharacterBody3D
 			bool touchesCrossover = target.StartsWith("Crossover", System.StringComparison.Ordinal)
 				|| _currentAnimStateName.StartsWith("Crossover", System.StringComparison.Ordinal);
 			bool touchesShot = IsJumpShotAnimation(target) || IsJumpShotAnimation(_currentAnimStateName);
+			bool leavesHesitation = _currentAnimStateName == "HesitationRecovery";
 			_animPlayback.Travel(target);
 			_currentAnimStateName = target;
-			// Evaluate the crossover boundary now, without advancing its clock.
+			// Evaluate the destination now without advancing its clock.
+			// Leaving Hesitation otherwise exposes the old authored Recovery
+			// pose for one frame after its grounded modifier has released.
 			// Otherwise Travel's destination remains one evaluation behind the display phase.
 			// https://docs.godotengine.org/en/4.7/classes/class_animationmixer.html#class-animationmixer-method-advance
-			if (touchesCrossover || touchesShot) _animTree.Advance(0);
+			if (touchesCrossover || touchesShot || leavesHesitation) _animTree.Advance(0);
 			// TimeSeek is a one-shot request. The zero-time boundary evaluation
 			// consumes it; reissue before the ordinary callback writes the final
 			// pose so it does not advance an extra Recovery key on this tick.
